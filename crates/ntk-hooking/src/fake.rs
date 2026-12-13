@@ -141,6 +141,7 @@ pub struct FakeCoordinatorClient {
     next_eldership: AtomicI64,
     reservations: Mutex<HashMap<(usize, i32), (u32, i32)>>,
     fail_reserve_at: Mutex<HashSet<usize>>,
+    unreachable_reserve_at: Mutex<HashSet<usize>>,
     evaluate_enter_outcomes: Mutex<VecDeque<Result<usize, CoordinatorError>>>,
     begin_enter_outcomes: Mutex<VecDeque<Result<(), CoordinatorError>>>,
     merge_decisions: Mutex<HashMap<i64, (bool, tokio::time::Instant)>>,
@@ -173,6 +174,15 @@ impl FakeCoordinatorClient {
     /// [`CoordinatorError::NoCoordinatorForLevel`].
     pub fn fail_reserve_at(&self, host_lvl: usize) {
         lock(&self.fail_reserve_at).insert(host_lvl);
+    }
+
+    /// Levels whose `reserve` fails with a *transient* error
+    /// ([`CoordinatorError::Unreachable`]) rather than "no coordinator here".
+    /// The climb-vs-no-answer distinction in `execute_search`'s first loop
+    /// turns on exactly this difference; `fail_reserve_at` alone cannot
+    /// express it.
+    pub fn unreachable_reserve_at(&self, host_lvl: usize) {
+        lock(&self.unreachable_reserve_at).insert(host_lvl);
     }
 
     /// The next position `reserve(host_lvl, _)` hands out (for a
@@ -281,6 +291,11 @@ impl CoordinatorClient for FakeCoordinatorClient {
             }
             if lock(&self.fail_reserve_at).contains(&host_lvl) {
                 return Err(CoordinatorError::NoCoordinatorForLevel);
+            }
+            if lock(&self.unreachable_reserve_at).contains(&host_lvl) {
+                return Err(CoordinatorError::Unreachable(
+                    "simulated transient failure".into(),
+                ));
             }
             let mut next_pos = lock(&self.next_pos);
             let pos = *next_pos.get(&host_lvl).unwrap_or(&0);
