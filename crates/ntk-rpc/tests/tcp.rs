@@ -5,9 +5,11 @@
 //! timeout behavior.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
+use nix::sys::socket::{setsockopt, sockopt::RcvBuf};
 use ntk_proto::v1::envelope::Body;
 use ntk_proto::v1::method_call::Call;
 use ntk_proto::v1::response::Outcome;
@@ -252,6 +254,95 @@ async fn request_with_incompatible_version_gets_an_error_reply() {
 
     cancel.cancel();
     server_task.await.expect("server task joins");
+}
+
+/// A peer that stops reading must not be able to pin a connection task past
+/// cancellation. The version-mismatch reply is the one reply path sent from
+/// the connection loop itself (outside any `inflight` task); if that send is
+/// not cancellable, a peer that never reads fills the single-slot reply queue,
+/// the send parks forever, and `serve()`'s final join never returns.
+#[tokio::test]
+async fn an_unreading_peer_cannot_pin_the_connection_past_cancellation() {
+    let server = TcpServer::bind("127.0.0.1:0".parse().unwrap(), 1 << 20)
+        .await
+        .expect("bind server");
+    let addr = server.local_addr().expect("server local_addr");
+    let cancel = CancellationToken::new();
+    let server_task = tokio::spawn(
+        server
+            .with_limits(ServerLimits {
+                reply_queue: 1,
+                ..ServerLimits::default()
+            })
+            .serve(ok_handler(), cancel.clone()),
+    );
+
+    let mut conn = raw_connection(addr).await;
+    // Clamp the client's receive window small so the stall arrives quickly;
+    // the wait below is what makes the test deterministic, not this.
+    setsockopt(conn.get_ref(), RcvBuf, &2048).expect("shrink client rcvbuf");
+    // Never read a single reply. Once the server's reply path parks, the
+    // server stops draining the socket, the client's sends back up, and this
+    // sender's progress counter freezes — that freeze IS the pinned state,
+    // observed rather than guessed.
+    let progress = Arc::new(AtomicU64::new(0));
+    let counter = progress.clone();
+    let sender = tokio::spawn(async move {
+        for i in 0..2_000_000u64 {
+            let envelope = Envelope::request(
+                ProtocolVersion {
+                    major: 99,
+                    minor: 0,
+                },
+                i,
+                caller(),
+                TypedValue::new("t", Vec::new()),
+                true,
+                MethodCall {
+                    call: Some(Call::QspnGotDestroy(Empty::VALUE)),
+                },
+            );
+            if conn.send(envelope).await.is_err() {
+                break;
+            }
+            counter.store(i, Ordering::SeqCst);
+        }
+    });
+
+    // Wait until the sender provably parks: its counter frozen for 400 ms.
+    let mut last_seen = u64::MAX;
+    let mut frozen_since = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = progress.load(Ordering::SeqCst);
+        if now != last_seen {
+            last_seen = now;
+            frozen_since = Instant::now();
+        } else if frozen_since.elapsed() >= Duration::from_millis(400) {
+            break;
+        }
+        if sender.is_finished() {
+            panic!("sender drained its budget without stalling — cannot reach the pinned state");
+        }
+    }
+    assert!(
+        last_seen != u64::MAX,
+        "the sender never sent anything — the mismatch path was not exercised"
+    );
+    cancel.cancel();
+
+    // With the cancellable send, the loop breaks, the socket closes, the
+    // blocked sender errors out, and `serve()` joins the connection task.
+    // Without it, the join hangs until this timeout fires.
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        sender.await.expect("sender task joins");
+        server_task.await.expect("server task joins");
+    })
+    .await;
+    assert!(
+        done.is_ok(),
+        "cancellation must not be pinned by an unreading peer"
+    );
 }
 
 #[tokio::test]

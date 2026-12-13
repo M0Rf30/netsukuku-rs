@@ -27,6 +27,7 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+nix = { workspace = true, features = ["socket"] }
 tokio = { workspace = true, features = [
   "net",
   "rt",
