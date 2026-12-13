@@ -333,9 +333,12 @@ async fn mid_batch_failure_recovers_on_the_next_apply_without_replaying_the_succ
     ]);
 
     let dest_b_net = kernel::addressing::gnode_destination(&naddr([1, 0, 1, 0]), dest_b).unwrap();
+    // A generic failure, not AlreadyExists: an EEXIST on add now self-heals
+    // (the installer replaces the leftover), so this test needs an error that
+    // still fails the batch.
     installer.kernel_ref().arm_route_failure(
         dest_b_net,
-        ntk_netlink::NetlinkError::AlreadyExists("simulated mid-batch failure".into()),
+        ntk_netlink::NetlinkError::InvalidArgument("simulated mid-batch failure".into()),
     );
 
     // First apply(): dest_a's add_route lands, dest_b's fails and aborts the batch.
@@ -385,7 +388,7 @@ async fn destination_that_fails_to_apply_then_vanishes_leaks_no_kernel_route() {
     let dest_net = kernel::addressing::gnode_destination(&naddr([1, 0, 1, 0]), dest).unwrap();
     installer.kernel_ref().arm_route_failure(
         dest_net,
-        ntk_netlink::NetlinkError::AlreadyExists("simulated failure".into()),
+        ntk_netlink::NetlinkError::InvalidArgument("simulated failure".into()),
     );
 
     // The only destination in the batch fails to apply: nothing landed in the kernel, and
@@ -400,6 +403,55 @@ async fn destination_that_fails_to_apply_then_vanishes_leaks_no_kernel_route() {
     installer.kernel_ref().clear_operations();
     let empty_snapshot = snapshot_with(vec![]);
     let delta = installer.apply(&empty_snapshot).await.unwrap();
+    assert_eq!(delta, Default::default());
+    assert!(installer.kernel_ref().operations().is_empty());
+}
+
+/// A route left in the kernel by a previous run (partial startup cleanup, failed
+/// migrate teardown — both warn-only paths) makes the first add fail with EEXIST.
+/// The installer must replace the leftover with the authoritative spec, not retry
+/// the add forever while the destination stays blackholed and every snapshot
+/// re-warns. (The identity path already adopts leftovers —
+/// `install_identity_adopts_leftover_address_and_rule_from_an_interrupted_run` —
+/// the route path was the outlier.)
+#[tokio::test]
+async fn a_leftover_kernel_route_is_replaced_instead_of_failing_forever() {
+    let kernel = fake();
+    let mut installer = RouteInstaller::new(kernel, naddr([1, 0, 1, 0]), TABLE, PRIORITY);
+    installer.set_arc_endpoint(
+        ArcId::from(1),
+        Ipv4Addr::new(192, 0, 2, 1),
+        Interface::name("eth0"),
+    );
+
+    let dest = HCoord::new(0, 2);
+    let snapshot = snapshot_with(vec![RouteEntry {
+        destination: dest,
+        paths: vec![path(1, Cost::Finite(10))],
+    }]);
+    let dest_net = kernel::addressing::gnode_destination(&naddr([1, 0, 1, 0]), dest).unwrap();
+    installer.kernel_ref().arm_route_failure(
+        dest_net,
+        ntk_netlink::NetlinkError::AlreadyExists("leftover from a previous run".into()),
+    );
+
+    // The armed EEXIST hits the add; the installer replaces the leftover instead
+    // of giving up on the destination.
+    let delta = installer.apply(&snapshot).await.unwrap();
+    assert_eq!(delta.added, 1);
+    let ops = installer.kernel_ref().operations();
+    assert!(
+        matches!(
+            ops.as_slice(),
+            [Operation::ChangeRoute(spec)] if spec.destination == dest_net
+        ),
+        "expected the leftover to be replaced by a ChangeRoute, got {ops:?}"
+    );
+
+    // Convergence: the next apply of the same snapshot is a true no-op — no
+    // add-retry storm, no repeated warn.
+    installer.kernel_ref().clear_operations();
+    let delta = installer.apply(&snapshot).await.unwrap();
     assert_eq!(delta, Default::default());
     assert!(installer.kernel_ref().operations().is_empty());
 }
