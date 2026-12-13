@@ -258,6 +258,29 @@ pub struct WiredMesh {
     uplinks: Vec<u32>,
 }
 
+/// Serializes root-namespace link creation across every scenario in this process.
+///
+/// [`wire`] and [`WiredMesh::link_bridges`] create links in the coordinator's shared,
+/// never-unshared root namespace *by name*, and every scenario's member ports are named
+/// `eth0`/`eth1` — two scenarios wiring concurrently (cargo's default parallel test mode)
+/// can land the same name in the same namespace, and one gets `EEXIST` mid-window. Wiring
+/// is a handful of netlink round trips, so holding this costs scenarios nothing measurable
+/// and makes the root namespace's link-name space single-writer by construction. A
+/// `tokio::sync::Mutex` (not `std`'s) deliberately: it has no poisoning, so a scenario
+/// panicking mid-wire can never wedge the later scenarios on a poisoned lock.
+static ROOT_LINK_CREATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Best-effort deletion of a root-namespace link by name — used only on [`wire`]'s failure
+/// path, to un-create a veth pair this very call created before its `[create -> move]`
+/// window completed. Deleting either end deletes the whole pair (`link::delete`'s own doc);
+/// errors here are swallowed because the caller still reports the *original* wiring failure,
+/// which is the one that matters.
+async fn discard_root_link(handle: &rtnetlink::Handle, name: &str) {
+    if let Ok(index) = link::index(handle, name).await {
+        let _ = link::delete(handle, index).await;
+    }
+}
+
 /// Wires every segment in `segments`: for each member, creates a veth pair (node-side `dev`,
 /// root-side `"{seg}p{i}"`), attaches the root side to that segment's bridge, and moves the
 /// node side into `node_fds[member.node]`. Call once, from the coordinator (root-namespace)
@@ -268,6 +291,7 @@ pub async fn wire(
     segments: &[Segment],
     node_fds: &[RawFd],
 ) -> anyhow::Result<WiredMesh> {
+    let _creation = ROOT_LINK_CREATION.lock().await;
     let mut ports = HashMap::new();
     let mut bridges = HashMap::new();
     for seg in segments {
@@ -281,13 +305,25 @@ pub async fn wire(
             link::create_veth(handle, member.dev, &root_port)
                 .await
                 .with_context(|| format!("segment {:?}: create veth for member {i}", seg.name))?;
-            let port_index = link::attach_to_bridge(handle, &root_port, bridge_index)
-                .await
-                .with_context(|| format!("segment {:?}: attach member {i}", seg.name))?;
-            link::move_to_ns(handle, member.dev, node_fds[member.node])
-                .await
-                .with_context(|| format!("segment {:?}: move member {i} in", seg.name))?;
+            // From here on the pair exists in the shared root namespace, so every failure
+            // below must delete it again before returning: an unmoved pair left behind is
+            // debris that every later scenario in this process then trips over (`EEXIST` on
+            // the shared member name). Safe to delete by name because this call just created
+            // it and [`ROOT_LINK_CREATION`] guarantees no other scenario holds these names.
+            let port_index = match link::attach_to_bridge(handle, &root_port, bridge_index).await {
+                Ok(index) => index,
+                Err(err) => {
+                    discard_root_link(handle, member.dev).await;
+                    return Err(err)
+                        .with_context(|| format!("segment {:?}: attach member {i}", seg.name));
+                }
+            };
             port_indices.push(port_index);
+            if let Err(err) = link::move_to_ns(handle, member.dev, node_fds[member.node]).await {
+                discard_root_link(handle, member.dev).await;
+                return Err(err)
+                    .with_context(|| format!("segment {:?}: move member {i} in", seg.name));
+            }
         }
         ports.insert(seg.name, port_indices);
         bridges.insert(seg.name, bridge_index);
@@ -330,6 +366,9 @@ impl WiredMesh {
         b: &str,
         name: &'static str,
     ) -> anyhow::Result<()> {
+        // Same root-namespace name space as [`wire`]: the uplink's two ends are created by
+        // name here, so this takes the same single-writer lock for the same reason.
+        let _creation = ROOT_LINK_CREATION.lock().await;
         let bridge_a = *self
             .bridges
             .get(a)

@@ -345,7 +345,6 @@ impl Dialer for TcpDialer {
 /// directly-adjacent peers per link, not broadcast domains with dozens of strangers
 /// self-assigning at once — and no worse than what RFC 3927 itself tolerates before its own
 /// probe-and-defend step would run.
-#[must_use]
 pub fn linklocal_allocator(my_id: ntk_neighborhood::NodeId) -> Box<dyn FnMut() -> String + Send> {
     let mut index: u32 = 0;
     Box::new(move || {
