@@ -1858,14 +1858,11 @@ where
             if let Some(qspn_arc) = qspn_arc {
                 ctx.registry.set_qspn_arc(link, qspn_arc);
                 if let Ok(via) = arc.neighbour_nic_addr.parse() {
-                    ctx.route_installer
-                        .lock()
-                        .await
-                        .set_arc_endpoint(
-                            qspn_arc,
-                            via,
-                            Interface::name(&arc.my_dev),
-                        );
+                    ctx.route_installer.lock().await.set_arc_endpoint(
+                        qspn_arc,
+                        via,
+                        Interface::name(&arc.my_dev),
+                    );
                 }
             }
             if let Err(err) = ctx

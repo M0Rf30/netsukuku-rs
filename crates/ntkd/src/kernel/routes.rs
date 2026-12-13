@@ -270,9 +270,7 @@ impl<K: Netlink> RouteInstaller<K> {
                     // while the warn repeats per event (blackhole + error
                     // storm). The snapshot is the authoritative state we can
                     // vouch for; replace the leftover instead of fighting it.
-                    Err(error) if error.is_already_exists() => {
-                        self.kernel.change_route(spec).await
-                    }
+                    Err(error) if error.is_already_exists() => self.kernel.change_route(spec).await,
                     Err(other) => Err(other),
                 }
             };

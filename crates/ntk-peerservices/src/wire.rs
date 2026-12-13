@@ -132,13 +132,13 @@ fn forwarder_from_wire(
     // unauthenticated, from any peer that knows a level-0 position. Upstream has
     // no wire layer to carry this bound; bound it here, next to the `lvl` check,
     // for the same reason.
-    if let Some(x) = x_macron.as_ref() {
-        if x.top() > n.top() {
-            return Err(Error::LevelOutOfRange {
-                level: x.top(),
-                levels: n.top(),
-            });
-        }
+    if let Some(x) = x_macron.as_ref()
+        && x.top() > n.top()
+    {
+        return Err(Error::LevelOutOfRange {
+            level: x.top(),
+            levels: n.top(),
+        });
     }
     if w.pos >= gsize {
         return Err(Error::PositionOutOfRange {
@@ -629,9 +629,7 @@ mod tests {
         let t = topology(&[2, 3, 2]);
         let mut w = forwarder_wire(0, 0);
         w.n = Some(wire::PeerTupleNode { pos: vec![0, 0] }); // top 2
-        w.x_macron = Some(wire::PeerTupleNode {
-            pos: vec![0, 0, 0],
-        }); // top 3 > 2: a relayed hop can land at level 2 >= n.top()
+        w.x_macron = Some(wire::PeerTupleNode { pos: vec![0, 0, 0] }); // top 3 > 2: a relayed hop can land at level 2 >= n.top()
         let err = forwarder_from_wire(&t, &w).unwrap_err();
         assert!(matches!(
             err,

@@ -49,6 +49,19 @@ pub struct NtkdConfig {
     /// Vala node: the `Auth` field is an optional protobuf field, so adding it is wire-compatible
     /// and only *enforcing* it is not. Enabling this requires [`NtkdConfig::node_key_path`],
     /// since a node that demands authentication must be able to authenticate itself.
+    ///
+    /// # Enforcement is partial, and the surface is narrow
+    ///
+    /// `require_auth` gates exactly two module surfaces today: the neighborhood's five RPC
+    /// methods (its manager rejects a `require_auth`-unmet `verified: None` unless the sender's
+    /// MAC is already known — itself an impersonation window while the flag is off, documented
+    /// on [`ntk_neighborhood::NeighborhoodConfig::require_auth`]) and `PeerService::exec`
+    /// (`ntk_peerservices::Config::require_auth`). The remaining modules — qspn, identities,
+    /// coordinator, hooking — receive the auth block and deliberately discard it: their methods
+    /// must stay reachable pre-join (hooking/coordinator negotiation happens before any
+    /// credential exists on a new node), and enforcing them uniformly is unfinished work, not a
+    /// promise this flag makes. Do not read `require_auth = true` as "all inbound RPCs are
+    /// authenticated".
     #[serde(default)]
     require_auth: bool,
 }
