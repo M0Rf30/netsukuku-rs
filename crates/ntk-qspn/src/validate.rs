@@ -109,6 +109,24 @@ pub fn check_incoming_message(m: &EtpMessage, my_naddr: &Naddr) -> bool {
     if m.node_address.topology() != my_naddr.topology() {
         return false;
     }
+    // The sender address gets the same range discipline as path hops: a
+    // virtual (out-of-range) position is as meaningless here as it is in
+    // `check_hop_list`, and `revise_etp` turns an accepted address into a
+    // zero-cost intrinsic path — publishing a destination no real node holds.
+    // The wire codec admits virtual positions by design (`new_allowing_virtual`,
+    // migration/hooking messages need them); this is the boundary that knows
+    // the topology, so bound it here — the same deliberate divergence from
+    // upstream as `check_hop_list`'s upper bound.
+    for l in 0..levels {
+        let gsize = my_naddr
+            .topology()
+            .gsize(l)
+            .expect("l < levels by construction");
+        match m.node_address.pos(l) {
+            Some(p) if p < gsize => {}
+            _ => return false,
+        }
+    }
     let same = (0..levels).all(|l| m.node_address.pos(l) == my_naddr.pos(l));
     if same {
         return false;
@@ -129,4 +147,63 @@ pub fn check_outgoing_message(m: &EtpMessage, my_naddr: &Naddr) -> bool {
         return false;
     }
     check_any_message(m, my_naddr.topology())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ntk_common::Fingerprint;
+
+    fn topo() -> Topology {
+        Topology::new([4, 4]).unwrap()
+    }
+
+    fn etp(sender: Naddr, levels: usize) -> EtpMessage {
+        EtpMessage {
+            node_address: sender,
+            // `level` advances only through `construct`, one pending-eldership
+            // entry consumed per level — `check_any_message` requires
+            // fp.level()==l.
+            fingerprints: (0..=levels)
+                .map(|l| {
+                    let mut f = Fingerprint::new(vec![9], 0, vec![0u32; l]);
+                    for _ in 0..l {
+                        f = f.construct(&[], false).expect("constructable");
+                    }
+                    f
+                })
+                .collect(),
+            nodes_inside: vec![1; levels + 1],
+            hops: Vec::new(),
+            paths: Vec::new(),
+        }
+    }
+
+    /// A virtual (out-of-range) sender position must be rejected like a virtual
+    /// hop: `revise_etp` would otherwise synthesize a zero-cost intrinsic path
+    /// to a coordinate no real node holds and publish it as a destination.
+    #[test]
+    fn incoming_message_with_a_virtual_sender_position_is_rejected() {
+        let t = topo();
+        let levels = t.levels();
+        let my = Naddr::new(t.clone(), [0, 0]).unwrap();
+        let gsize0 = t.gsize(0).unwrap();
+        let virtual_sender = Naddr::new_allowing_virtual(t.clone(), [gsize0 + 1, 0])
+            .expect("virtual address is otherwise well-formed");
+        let m = etp(virtual_sender, levels);
+        assert!(
+            !check_incoming_message(&m, &my),
+            "a virtual node_address must not pass ingress validation"
+        );
+    }
+
+    /// The same check must not reject an ordinary in-range sender.
+    #[test]
+    fn incoming_message_with_a_real_sender_position_is_accepted() {
+        let t = topo();
+        let levels = t.levels();
+        let my = Naddr::new(t.clone(), [0, 0]).unwrap();
+        let m = etp(Naddr::new(t.clone(), [1, 2]).unwrap(), levels);
+        assert!(check_incoming_message(&m, &my));
+    }
 }
