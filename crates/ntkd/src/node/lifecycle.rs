@@ -1837,20 +1837,36 @@ where
             let Some(cost) = arc.cost else { return };
             let add_arc_result = ctx.qspn.add_arc(cost).await;
             tracing::debug!(?link, ?cost, mac = %arc.neighbour_mac, ok = add_arc_result.is_ok(), "qspn: add_arc for newly discovered arc");
+            // A failed add_arc (e.g. `ActorGone` when this event queued across a
+            // migration that respawned the qspn actor) means the arc is not
+            // routable *yet* — but the link is live (dialed above, monitored by
+            // neighborhood, exported in its snapshot), and upstream negotiates a
+            // new arc through hooking first and routes over it after the merge.
+            // Gating hooking/identities on qspn success inverts that order and
+            // silently drops join capability on a transient failure, while every
+            // consumer still sees a live arc. The qspn-dependent wiring is
+            // skipped instead; a replayed ArcAdded retries add_arc (the guard at
+            // the top of this arm passes: no registry entry was set), so routing
+            // catches up when the failure clears.
             let qspn_arc = match add_arc_result {
-                Ok(qspn_arc) => qspn_arc,
+                Ok(qspn_arc) => Some(qspn_arc),
                 Err(err) => {
-                    tracing::warn!(?link, mac = %arc.neighbour_mac, %err, "qspn: add_arc failed, arc will not be routed");
-                    return;
+                    tracing::warn!(?link, mac = %arc.neighbour_mac, %err, "qspn: add_arc failed, arc will not be routed until re-added");
+                    None
                 }
             };
-            ctx.registry.set_qspn_arc(link, qspn_arc);
-            if let Ok(via) = arc.neighbour_nic_addr.parse() {
-                ctx.route_installer.lock().await.set_arc_endpoint(
-                    qspn_arc,
-                    via,
-                    Interface::name(&arc.my_dev),
-                );
+            if let Some(qspn_arc) = qspn_arc {
+                ctx.registry.set_qspn_arc(link, qspn_arc);
+                if let Ok(via) = arc.neighbour_nic_addr.parse() {
+                    ctx.route_installer
+                        .lock()
+                        .await
+                        .set_arc_endpoint(
+                            qspn_arc,
+                            via,
+                            Interface::name(&arc.my_dev),
+                        );
+                }
             }
             if let Err(err) = ctx
                 .identities
