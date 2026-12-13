@@ -1674,6 +1674,21 @@ where
         if entry.arc.state == ArcState::Established {
             return;
         }
+        // Re-check the cap here rather than trusting the `can_i` computed when the
+        // request went out: the export lands after an unbounded round trip through
+        // `self.tasks`, and discovery is symmetric, so a second arc can be exported
+        // in that window. This is the only place that spends a slot, so a filled
+        // cap must refuse here — otherwise `max_arcs` is advisory only and ntkd's
+        // qspn ArcId registry (and `NeighborhoodConfig::max_arcs` itself) grows
+        // past it. The arc stays `Requested`; the peer's next `request_arc`
+        // re-negotiates and sees a fresh `can_i = false`.
+        if self.exported_count() >= self.max_arcs {
+            tracing::debug!(
+                mac,
+                "ntk-neighborhood: export_arc refused, arc cap reached during negotiation"
+            );
+            return;
+        }
         let Some(caller_nic) = self.nics.get(&entry.arc.my_dev).map(|nic| NicRef {
             mac: nic.mac.clone(),
             nic_addr: nic.local_address.clone(),
@@ -2164,6 +2179,42 @@ mod tests {
             .try_recv()
             .expect("the spawned task should have fed a command back");
         mgr.handle_command(cmd).await;
+    }
+
+    /// The cap is spent at export time, after an unbounded negotiation round
+    /// trip — a concurrent export can fill it in that window. `export_arc` must
+    /// refuse the second arc instead of growing past `max_arcs`.
+    #[tokio::test]
+    async fn export_arc_refuses_once_the_cap_is_filled_during_negotiation() {
+        let (mut mgr, _self_rx) = test_manager(NodeId::from_raw(1).unwrap(), true);
+        mgr.max_arcs = 1;
+        mgr.nics
+            .insert("eth0".to_owned(), nic_state("my-mac", "169.254.0.1"));
+        for mac in ["peer-a", "peer-b"] {
+            mgr.arcs.insert(
+                mac.to_owned(),
+                arc_entry(
+                    NodeId::from_raw(2).unwrap(),
+                    mac,
+                    "169.254.0.9",
+                    "eth0",
+                    ArcState::Requested,
+                    None,
+                ),
+            );
+        }
+
+        mgr.export_arc("peer-a");
+        assert_eq!(mgr.exported_count(), 1);
+
+        mgr.export_arc("peer-b");
+        assert_eq!(
+            mgr.exported_count(),
+            1,
+            "the cap filled during negotiation: the second export must be refused"
+        );
+        assert_eq!(mgr.arcs["peer-a"].arc.state, ArcState::Established);
+        assert_eq!(mgr.arcs["peer-b"].arc.state, ArcState::Requested);
     }
 
     // ---- find_collision: the four dedup rules -----------------------------

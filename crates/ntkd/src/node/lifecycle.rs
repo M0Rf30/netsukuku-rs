@@ -1692,6 +1692,16 @@ where
         Ok(generation) => generation,
         Err(err) => {
             tracing::error!(%err, "migrate: bootstrapping the entering generation failed, aborting");
+            // Stop the half-booted generation before recovering. Its JoinSet would
+            // abort the tasks on drop (tokio's documented Drop semantics), but
+            // abort-mid-await is not how this repo shuts actors down — the
+            // generation-swap path above (:1655-1656) cancels the token and drains
+            // first, and the same applies here: an orphan qspn/coordinator actor
+            // aborted at an arbitrary await point beside a freshly recovered one is
+            // exactly the two-generations-beside-each-other state the cancel token
+            // exists to prevent.
+            new_generation_cancel.cancel();
+            while new_tasks.join_next().await.is_some() {}
             // The previous generation's actors/kernel state are already torn down above, so
             // restore everything that can be restored: the identity registry (`old_id` regains
             // Main status, `new_id` is gone) and the network id the migration had adopted.
