@@ -5,8 +5,11 @@
 //! `MethodCall::coordinator_execute_*` arms (`ntk-proto/proto/ntk.proto`) to a [`Handle`].
 //!
 //! Each arm's real work (propagation fanout, then the local Hooking callback) can itself cascade
-//! into further outbound calls, so it is spawned rather than awaited inline — matching
-//! `ntk_peerservices::PeersRpcHandler`'s own handling of `forward_peer_message`.
+//! into further outbound calls, so it is handed to the actor's tracked background set
+//! ([`Handle::spawn_background`]) rather than awaited inline — matching
+//! `ntk_peerservices::PeersRpcHandler`'s own handling of `forward_peer_message`, but with the
+//! task owned by the actor: panics are logged instead of swallowed, and shutdown drains the work
+//! instead of leaving it detached.
 
 use std::fmt;
 
@@ -72,38 +75,51 @@ impl RpcHandler for CoordinatorRpcHandler {
                 Call::CoordinatorExecutePrepareMigration(wire_args) => {
                     let args = unpack_propagation_args(&wire_args)
                         .map_err(|e| malformed(e.to_string()))?;
-                    let handle = self.handle.clone();
-                    tokio::spawn(
-                        async move { handle.handle_execute_prepare_migration(args).await },
-                    );
+                    let work = {
+                        let handle = self.handle.clone();
+                        async move { handle.handle_execute_prepare_migration(args).await }
+                    };
+                    self.handle.spawn_background(work).await;
                     Ok(empty_ok())
                 }
                 Call::CoordinatorExecuteFinishMigration(wire_args) => {
                     let args = unpack_propagation_args(&wire_args)
                         .map_err(|e| malformed(e.to_string()))?;
-                    let handle = self.handle.clone();
-                    tokio::spawn(async move { handle.handle_execute_finish_migration(args).await });
+                    let work = {
+                        let handle = self.handle.clone();
+                        async move { handle.handle_execute_finish_migration(args).await }
+                    };
+                    self.handle.spawn_background(work).await;
                     Ok(empty_ok())
                 }
                 Call::CoordinatorExecutePrepareEnter(wire_args) => {
                     let args = unpack_propagation_args(&wire_args)
                         .map_err(|e| malformed(e.to_string()))?;
-                    let handle = self.handle.clone();
-                    tokio::spawn(async move { handle.handle_execute_prepare_enter(args).await });
+                    let work = {
+                        let handle = self.handle.clone();
+                        async move { handle.handle_execute_prepare_enter(args).await }
+                    };
+                    self.handle.spawn_background(work).await;
                     Ok(empty_ok())
                 }
                 Call::CoordinatorExecuteFinishEnter(wire_args) => {
                     let args = unpack_propagation_args(&wire_args)
                         .map_err(|e| malformed(e.to_string()))?;
-                    let handle = self.handle.clone();
-                    tokio::spawn(async move { handle.handle_execute_finish_enter(args).await });
+                    let work = {
+                        let handle = self.handle.clone();
+                        async move { handle.handle_execute_finish_enter(args).await }
+                    };
+                    self.handle.spawn_background(work).await;
                     Ok(empty_ok())
                 }
                 Call::CoordinatorExecuteWeHaveSplitted(wire_args) => {
                     let args = unpack_propagation_args(&wire_args)
                         .map_err(|e| malformed(e.to_string()))?;
-                    let handle = self.handle.clone();
-                    tokio::spawn(async move { handle.handle_execute_we_have_splitted(args).await });
+                    let work = {
+                        let handle = self.handle.clone();
+                        async move { handle.handle_execute_we_have_splitted(args).await }
+                    };
+                    self.handle.spawn_background(work).await;
                     Ok(empty_ok())
                 }
                 _ => Err(malformed("not a Coordinator method")),
