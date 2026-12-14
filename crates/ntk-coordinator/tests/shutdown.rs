@@ -10,6 +10,12 @@
 //! `tokio::spawn`'d here, mirroring how `Handle::finish_enter` really spawns), they were silently
 //! swallowed by the runtime instead of failing any test. This test installs a panic hook to catch
 //! that swallowed panic directly.
+//!
+//! Since the background work moved onto the actor's tracked set (`Handle::spawn_background`), the
+//! teardown reaps that set gracefully instead of leaving the apply detached — the apply is
+//! therefore guaranteed to *finish* before `Manager::run` returns, and the release below must run
+//! concurrently with the reap, not after it (gating it behind `manager_task.await` would deadlock
+//! by design: the reap is what waits for the gated apply).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -176,18 +182,25 @@ async fn finish_enter_racing_its_own_generation_teardown_never_panics() {
         }
     });
 
-    // Wait until the detached task is parked inside `PropagationHandler::finish_enter` (real
+    // Wait until the apply task is parked inside `PropagationHandler::finish_enter` (real
     // in-flight actor-adjacent state), then tear the actor down out from under it.
     ready.notified().await;
     cancel.cancel();
+
+    // The reap waits for the parked apply, so release it concurrently: it resumes inside the
+    // drain and calls `handle.schedule_propagation_cleanup(...)`, which casts onto the now-closed
+    // channel. That must be an ordinary no-op, not a panic.
+    let release_task = tokio::spawn({
+        let release = release.clone();
+        async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            release.notify_one();
+        }
+    });
     manager_task
         .await
         .expect("the Manager's own task must not panic on cancellation");
-
-    // Now let the detached task resume: it calls `handle.schedule_propagation_cleanup(...)`,
-    // which — after `propagation_retention` — casts `Cmd::ExpirePropagation` onto the now-closed
-    // channel. This must be an ordinary no-op, not a panic.
-    release.notify_one();
+    release_task.await.expect("the release task must not panic");
     finish_enter_task
         .await
         .expect("finish_enter's own call must not panic");

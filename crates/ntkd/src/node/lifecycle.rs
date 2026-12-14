@@ -345,7 +345,6 @@ impl Dialer for TcpDialer {
 /// directly-adjacent peers per link, not broadcast domains with dozens of strangers
 /// self-assigning at once — and no worse than what RFC 3927 itself tolerates before its own
 /// probe-and-defend step would run.
-#[must_use]
 pub fn linklocal_allocator(my_id: ntk_neighborhood::NodeId) -> Box<dyn FnMut() -> String + Send> {
     let mut index: u32 = 0;
     Box::new(move || {
@@ -1693,6 +1692,16 @@ where
         Ok(generation) => generation,
         Err(err) => {
             tracing::error!(%err, "migrate: bootstrapping the entering generation failed, aborting");
+            // Stop the half-booted generation before recovering. Its JoinSet would
+            // abort the tasks on drop (tokio's documented Drop semantics), but
+            // abort-mid-await is not how this repo shuts actors down — the
+            // generation-swap path above (:1655-1656) cancels the token and drains
+            // first, and the same applies here: an orphan qspn/coordinator actor
+            // aborted at an arbitrary await point beside a freshly recovered one is
+            // exactly the two-generations-beside-each-other state the cancel token
+            // exists to prevent.
+            new_generation_cancel.cancel();
+            while new_tasks.join_next().await.is_some() {}
             // The previous generation's actors/kernel state are already torn down above, so
             // restore everything that can be restored: the identity registry (`old_id` regains
             // Main status, `new_id` is gone) and the network id the migration had adopted.
@@ -1838,20 +1847,33 @@ where
             let Some(cost) = arc.cost else { return };
             let add_arc_result = ctx.qspn.add_arc(cost).await;
             tracing::debug!(?link, ?cost, mac = %arc.neighbour_mac, ok = add_arc_result.is_ok(), "qspn: add_arc for newly discovered arc");
+            // A failed add_arc (e.g. `ActorGone` when this event queued across a
+            // migration that respawned the qspn actor) means the arc is not
+            // routable *yet* — but the link is live (dialed above, monitored by
+            // neighborhood, exported in its snapshot), and upstream negotiates a
+            // new arc through hooking first and routes over it after the merge.
+            // Gating hooking/identities on qspn success inverts that order and
+            // silently drops join capability on a transient failure, while every
+            // consumer still sees a live arc. The qspn-dependent wiring is
+            // skipped instead; a replayed ArcAdded retries add_arc (the guard at
+            // the top of this arm passes: no registry entry was set), so routing
+            // catches up when the failure clears.
             let qspn_arc = match add_arc_result {
-                Ok(qspn_arc) => qspn_arc,
+                Ok(qspn_arc) => Some(qspn_arc),
                 Err(err) => {
-                    tracing::warn!(?link, mac = %arc.neighbour_mac, %err, "qspn: add_arc failed, arc will not be routed");
-                    return;
+                    tracing::warn!(?link, mac = %arc.neighbour_mac, %err, "qspn: add_arc failed, arc will not be routed until re-added");
+                    None
                 }
             };
-            ctx.registry.set_qspn_arc(link, qspn_arc);
-            if let Ok(via) = arc.neighbour_nic_addr.parse() {
-                ctx.route_installer.lock().await.set_arc_endpoint(
-                    qspn_arc,
-                    via,
-                    Interface::name(&arc.my_dev),
-                );
+            if let Some(qspn_arc) = qspn_arc {
+                ctx.registry.set_qspn_arc(link, qspn_arc);
+                if let Ok(via) = arc.neighbour_nic_addr.parse() {
+                    ctx.route_installer.lock().await.set_arc_endpoint(
+                        qspn_arc,
+                        via,
+                        Interface::name(&arc.my_dev),
+                    );
+                }
             }
             if let Err(err) = ctx
                 .identities

@@ -629,8 +629,8 @@ impl QspnState {
     fn my_gnode_neighbors(&self, i: usize) -> Vec<HCoord> {
         let levels = self.levels();
         let mut y_set: Vec<HCoord> = Vec::new();
-        for l in i..levels {
-            for x in self.destinations[l].values() {
+        for level_destinations in &self.destinations[i..levels] {
+            for x in level_destinations.values() {
                 for np in &x.paths {
                     let mut y = np.path.hops[0];
                     if y.level == i {

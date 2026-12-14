@@ -660,8 +660,22 @@ impl Handle {
             let delivered = self.try_forward(&mf2, x).await;
             if delivered {
                 if let Some(originator) = self.env.dial(&mf.n) {
-                    let gn = make_tuple_gnode(&topology, &my_pos, x, mf.n.top());
-                    let _ = originator.set_next_destination(mf.msg_id, gn).await;
+                    // `make_tuple_gnode` asserts `top > h.level` (release-fatal),
+                    // and the relay may legitimately pick a hop `x` whose level
+                    // reaches `x_macron.top() - 1` — which can be `>= mf.n.top()`
+                    // whenever the originator scoped `x_macron` wider than its own
+                    // tuple. That is not crafted input: upstream's own relay does
+                    // it (`mf2.x_macron` is a prefix of `mf.x_macron` while
+                    // `mf2.n` stays `mf.n`), so the wire must not bound it either —
+                    // doing so dropped legitimate migration traffic. Such a hop is
+                    // outside the originator's tuple, so there is no next-destination
+                    // gnode to report: skip the hint (the originator still learns
+                    // the message left through the normal response path) rather
+                    // than panic on peer-influenced state.
+                    if x.level < mf.n.top() {
+                        let gn = make_tuple_gnode(&topology, &my_pos, x, mf.n.top());
+                        let _ = originator.set_next_destination(mf.msg_id, gn).await;
+                    }
                 }
                 return;
             }

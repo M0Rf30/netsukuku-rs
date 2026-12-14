@@ -260,7 +260,19 @@ impl<K: Netlink> RouteInstaller<K> {
             let result = if self.applied.contains_key(destination) {
                 self.kernel.change_route(spec).await
             } else {
-                self.kernel.add_route(spec).await
+                match self.kernel.add_route(spec).await {
+                    Ok(()) => Ok(()),
+                    // A route to this destination already in the kernel that
+                    // `self.applied` never recorded — a leftover from a previous
+                    // run, partial startup cleanup, or a failed migrate teardown
+                    // (all warn-only paths) — would fail this add with EEXIST on
+                    // every snapshot forever: the destination stays uninstalled
+                    // while the warn repeats per event (blackhole + error
+                    // storm). The snapshot is the authoritative state we can
+                    // vouch for; replace the leftover instead of fighting it.
+                    Err(error) if error.is_already_exists() => self.kernel.change_route(spec).await,
+                    Err(other) => Err(other),
+                }
             };
             match result {
                 Ok(()) => {
