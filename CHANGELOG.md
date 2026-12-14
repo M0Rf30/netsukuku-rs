@@ -4,6 +4,70 @@ All notable changes to this project are documented here. Versions follow [Semant
 Versioning](https://semver.org/spec/v2.0.0.html); the twelve `ntk-*` crates and `ntkd` are
 released in lockstep, so they always share a version even when only some of them changed.
 
+## [Unreleased]
+
+### Fixed
+
+- **A relayed forwarder's `x_macron` wider than the origin tuple no longer reaches a
+  release-fatal assert.** `make_tuple_gnode` is fatal when `x.level >= n.top()`, and a relayed
+  forwarder whose search scope is wider than `n` could put such a hop in `forward_msg`'s
+  post-delivery `set_next_destination` hint — remotely reachable, and aborting under the `dist`
+  profile's `panic = "abort"`. The first attempt bounded `x_macron` at wire decode; mesh
+  evidence (`isolated_merge` stalling with members scattered) then showed upstream's own relay
+  *legitimately* produces such forwarders (`mf2.x_macron` is a prefix of `mf.x_macron` while
+  `mf2.n` stays `mf.n`), so the bound was reverted — it dropped in-flight migration traffic. The
+  call site is guarded instead: a hop outside the originator's tuple has no next-destination
+  gnode to report, so the hint is skipped, and the response path still learns the message left.
+- **A virtual ETP sender address no longer passes ingress validation.** A virtual `node_address`
+  cleared `check_incoming_message` and became a published destination via `revise_etp`'s
+  zero-cost intrinsic path. Senders are now range-checked per level, consistent with
+  `check_hop_list`'s existing rejection of out-of-range hop positions.
+- **`max_arcs` is enforced where the slot is spent, not only where it is promised.** `can_i` is
+  computed at `request_arc` time, but `export_arc` — the only place a slot is consumed — never
+  re-checked the cap, and the unbounded task round trip plus symmetric discovery let exports
+  exceed it, breaking the bound ntkd's ArcId registry relies on. The cap is re-checked at export
+  time; a refused arc stays `Requested`, so the next `request_arc` re-negotiates a fresh `can_i`.
+- **Module actors no longer leak untracked tasks, and delayed timers are cancellable.**
+  ntk-coordinator's five `Execute*` RPC arms and six local-apply/cleanup spawns were bare
+  `tokio::spawn` with dropped handles — panics silently swallowed (the same class that hid a
+  peerservices shutdown bug), and shutdown left work detached. They now route through an
+  actor-owned `JoinSet` that `run` reaps gracefully: close-then-join, never `JoinSet::shutdown`,
+  whose Drop aborts — wrong for the propagation tasks. Retention-cleanup sleeps select on
+  command-channel close, so teardown no longer waits out the 200 s default window. ntk-qspn's
+  three bare-sleep timer tasks select on close the same way and log `JoinError` panics instead
+  of matching `Some(_)`; ntk-hooking's `EnterGuard::drop` no longer spawns an abort retry
+  without a runtime context, which panicked once the runtime was gone.
+- **RPC reply paths are bounded by cancellation.** An unread peer could pin a connection past
+  cancellation at two reply-path sites in ntk-rpc; both are now cancellation-bounded, pinned by
+  a deterministic test (RED 11.2 s → GREEN 3.5 s).
+- **`migrate()`'s failure branch no longer aborts tasks beside a freshly recovered generation.**
+  It dropped `new_generation_cancel`/`new_tasks` un-referenced, and `JoinSet`'s Drop then aborts
+  tasks mid-await. It now cancels and drains before the recovery bootstrap, mirroring the
+  success-path generation-swap idiom.
+- **The kernel route installer survives leftover routes instead of blackholing the prefix.** A
+  residual route made `add` fail with `EEXIST` forever; `is_already_exists()` now falls back to
+  `change_route` — the snapshot is authoritative, and the identity path already adopted
+  leftovers.
+- **An `ArcAdded` whose qspn `add_arc` failed keeps its hooking/identity wiring.** The event was
+  dropped whole, stranding both behind a routing failure. Upstream negotiates via hooking first
+  and replayed events retry, so only the qspn wiring is skipped now.
+- **Hooking search climbs only on `NoCoordinatorForLevel`.** It climbed on *any* coordinator
+  error, including transient `Unreachable`, contradicting the trait's own contract; a transient
+  failure now retries the level instead of abandoning it.
+- **Mesh-fixture scenarios no longer collide on root-namespace link names.** The netns fixture
+  creates every scenario's veths/bridges in the shared root namespace by name (members are all
+  `eth0`/`eth1`) with no serialization: parallel scenarios raced on `EEXIST`, and a test failing
+  mid-wire left its half-created veth behind, poisoning every later test in the run (the 7/7
+  instant-fail cascade). Root-namespace link creation is serialized behind a mutex, and `wire()`
+  deletes its own pair on any failure path before returning the original error.
+
+### Changed
+
+- **`require_auth`'s real enforcement surface is documented in `kernel/config.rs`.** It is
+  enforced narrowly (neighborhood's five methods plus `PeerService::exec`); uniform enforcement
+  would break pre-join negotiation and upstream interop, so the surface is documented rather
+  than changed — widening it is an owner policy decision, not a silent fix.
+
 ## [0.1.9]
 
 Hardening release from a full-codebase review. Several peer-triggerable panics (fatal under the
