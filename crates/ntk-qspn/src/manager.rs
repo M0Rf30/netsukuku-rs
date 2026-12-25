@@ -805,7 +805,16 @@ impl Actor {
                         None => break,
                     }
                 }
-                Some(_) = self.timers.join_next(), if !self.timers.is_empty() => {}
+                Some(joined) = self.timers.join_next(), if !self.timers.is_empty() => {
+                    // A panic in a timer task (an ETP fetch, a delayed command) must not
+                    // vanish silently — every other task owner in this workspace logs or
+                    // re-raises (see ntk-rpc's connection loop, supervisor, hooking).
+                    if let Err(error) = joined
+                        && error.is_panic()
+                    {
+                        warn!(error = %error, "qspn: background timer task panicked");
+                    }
+                }
             }
         }
         self.timers.shutdown().await;

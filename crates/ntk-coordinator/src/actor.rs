@@ -14,11 +14,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use ntk_common::Topology;
 use ntk_proto::v1::TypedValue;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use crate::config::Config;
 use crate::domain::{
@@ -74,6 +77,11 @@ enum Cmd {
         reply: oneshot::Sender<HandOff>,
     },
     InvalidateNNodes,
+    /// Hands fire-and-forget work (propagation fanout tails, local applies,
+    /// retention timers) to the actor's background [`JoinSet`] — see
+    /// [`Handle::spawn_background`]. Intercepted by [`Manager::run`] before
+    /// the command reaches [`State::handle`].
+    Background(BoxFuture<'static, ()>),
 }
 
 struct State {
@@ -302,6 +310,9 @@ impl State {
 
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
+            // Intercepted by `Manager::run` before it ever reaches here; the
+            // arm only exists to keep this match exhaustive.
+            Cmd::Background(_) => {}
             Cmd::NumberOfNodes { reply } => {
                 let _ = reply.send(self.number_of_nodes());
             }
@@ -383,6 +394,10 @@ fn mix_propagation_id(node_key: u64, counter: i32) -> i32 {
 pub struct Manager {
     state: State,
     cmd_rx: mpsc::Receiver<Cmd>,
+    /// Fire-and-forget work routed through [`Handle::spawn_background`]:
+    /// propagation fanout tails, local applies, retention timers. Reaped by
+    /// this owner, never left detached.
+    background: JoinSet<()>,
 }
 
 impl std::fmt::Debug for Manager {
@@ -444,20 +459,72 @@ impl Manager {
             snapshot_rx,
             events_tx,
         };
-        (Self { state, cmd_rx }, handle)
+        (
+            Self {
+                state,
+                cmd_rx,
+                background: JoinSet::new(),
+            },
+            handle,
+        )
     }
 
-    /// Runs the actor loop until `cancel` fires or every [`Handle`] is dropped.
+    /// Runs the actor loop until `cancel` fires or every [`Handle`] is dropped, then reaps the
+    /// background [`JoinSet`] gracefully (close-then-join, never abort): a generation's teardown
+    /// must not race a still-applying propagation. See the drain comment at the end of the body
+    /// for why aborting is not an option here.
     pub async fn run(mut self, cancel: CancellationToken) {
         loop {
             tokio::select! {
-                () = cancel.cancelled() => return,
-                cmd = self.cmd_rx.recv() => {
-                    match cmd {
-                        Some(cmd) => self.state.handle(cmd),
-                        None => return,
+                () = cancel.cancelled() => break,
+                Some(joined) = self.background.join_next(), if !self.background.is_empty() => {
+                    // The whole point of tracking background work is that its
+                    // failures are observable: log panics, keep serving.
+                    if let Err(error) = joined
+                        && error.is_panic()
+                    {
+                        warn!(error = %error, "coordinator: background task panicked");
                     }
                 }
+                cmd = self.cmd_rx.recv() => {
+                    match cmd {
+                        Some(Cmd::Background(f)) => {
+                            self.background.spawn(f);
+                        }
+                        Some(cmd) => self.state.handle(cmd),
+                        None => break,
+                    }
+                }
+            }
+        }
+        // The actor is going away. Close the command channel first so tracked
+        // work waiting on it (retention timers selecting `closed()`) wakes
+        // instead of sleeping out its window, then REAP the background set —
+        // deliberately NOT `JoinSet::shutdown()`, which aborts: a generation's
+        // teardown must not race a still-applying propagation (the local apply
+        // of a `finish_*` is what triggers the rehook in ntkd, and it can
+        // legitimately outlive this generation — see `shutdown.rs`), so every
+        // task here must be allowed to finish. Commands already queued are still
+        // served: `close()` keeps them buffered, so a task awaiting a reply to one
+        // would otherwise wait forever (`migrate()` joins this actor with no
+        // timeout), and a queued `Cmd::Background` would be lost.
+        self.cmd_rx.close();
+        loop {
+            tokio::select! {
+                Some(cmd) = self.cmd_rx.recv() => match cmd {
+                    Cmd::Background(f) => {
+                        self.background.spawn(f);
+                    }
+                    cmd => self.state.handle(cmd),
+                },
+                Some(joined) = self.background.join_next() => {
+                    if let Err(error) = joined
+                        && error.is_panic()
+                    {
+                        warn!(error = %error, "coordinator: background task panicked");
+                    }
+                }
+                else => break,
             }
         }
     }
@@ -503,6 +570,19 @@ impl Handle {
     /// than treated as an error.
     async fn cast(&self, cmd: Cmd) {
         let _ = self.cmd_tx.send(cmd).await;
+    }
+
+    /// Routes fire-and-forget work through the actor's background [`JoinSet`]
+    /// instead of a bare `tokio::spawn`: the task is then tracked — panics
+    /// surface (and are logged) in [`Manager::run`] rather than vanishing, and
+    /// shutdown drains it instead of leaving work detached past the
+    /// generation. A closed channel means the actor already shut down, so the
+    /// work has nowhere to run — folded into a no-op exactly like [`Handle::cast`].
+    pub(crate) async fn spawn_background(
+        &self,
+        f: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        self.cast(Cmd::Background(Box::pin(f))).await;
     }
 
     /// The [`Topology`] this Coordinator instance is running on.
@@ -685,13 +765,22 @@ impl Handle {
         self.cast(Cmd::InvalidateNNodes).await;
     }
 
-    fn schedule_propagation_cleanup(&self, propagation_id: i32) {
+    async fn schedule_propagation_cleanup(&self, propagation_id: i32) {
         let handle = self.clone();
         let retention = self.config.propagation_retention;
-        tokio::spawn(async move {
-            tokio::time::sleep(retention).await;
-            handle.cast(Cmd::ExpirePropagation { propagation_id }).await;
-        });
+        let cmd_tx = self.cmd_tx.clone();
+        self.spawn_background(async move {
+            // `closed()` (the actor's receiver gone) keeps the shutdown drain
+            // from waiting out a full retention window — the expiry has no
+            // recipient by then anyway.
+            tokio::select! {
+                () = tokio::time::sleep(retention) => {
+                    handle.cast(Cmd::ExpirePropagation { propagation_id }).await;
+                }
+                () = cmd_tx.closed() => {}
+            }
+        })
+        .await;
     }
 
     /// Builds a fresh propagation envelope for `level` (`CoordinatorManager.prepare_propagation`,
@@ -742,7 +831,7 @@ impl Handle {
         self.propagation_handler
             .prepare_migration(args.level, args.data.clone())
             .await;
-        self.schedule_propagation_cleanup(args.propagation_id);
+        self.schedule_propagation_cleanup(args.propagation_id).await;
     }
 
     /// `finish_migration`: fan out to the all-neighbors group, then apply locally in a spawned
@@ -762,13 +851,16 @@ impl Handle {
             .execute_finish_migration(args.clone())
             .await;
         let handle = self.clone();
-        tokio::spawn(async move {
+        self.spawn_background(async move {
             handle
                 .propagation_handler
                 .finish_migration(args.level, args.data.clone())
                 .await;
-            handle.schedule_propagation_cleanup(args.propagation_id);
-        });
+            handle
+                .schedule_propagation_cleanup(args.propagation_id)
+                .await;
+        })
+        .await;
     }
 
     /// `prepare_enter` (`coord.vala:322-342`), same shape as [`Handle::prepare_migration`].
@@ -782,7 +874,7 @@ impl Handle {
         self.propagation_handler
             .prepare_enter(args.level, args.data.clone())
             .await;
-        self.schedule_propagation_cleanup(args.propagation_id);
+        self.schedule_propagation_cleanup(args.propagation_id).await;
     }
 
     /// `finish_enter` (`coord.vala:344-381`), same shape as [`Handle::finish_migration`] — the
@@ -800,13 +892,16 @@ impl Handle {
             .execute_finish_enter(args.clone())
             .await;
         let handle = self.clone();
-        tokio::spawn(async move {
+        self.spawn_background(async move {
             handle
                 .propagation_handler
                 .finish_enter(args.level, args.data.clone())
                 .await;
-            handle.schedule_propagation_cleanup(args.propagation_id);
-        });
+            handle
+                .schedule_propagation_cleanup(args.propagation_id)
+                .await;
+        })
+        .await;
     }
 
     /// `we_have_splitted` (`coord.vala:383-420`), same shape as [`Handle::finish_migration`].
@@ -821,13 +916,16 @@ impl Handle {
             .execute_we_have_splitted(args.clone())
             .await;
         let handle = self.clone();
-        tokio::spawn(async move {
+        self.spawn_background(async move {
             handle
                 .propagation_handler
                 .we_have_splitted(args.level, args.data.clone())
                 .await;
-            handle.schedule_propagation_cleanup(args.propagation_id);
-        });
+            handle
+                .schedule_propagation_cleanup(args.propagation_id)
+                .await;
+        })
+        .await;
     }
 
     /// Server-received counterpart of [`Handle::prepare_migration`]
@@ -842,7 +940,7 @@ impl Handle {
         self.propagation_handler
             .prepare_migration(args.level, args.data.clone())
             .await;
-        self.schedule_propagation_cleanup(args.propagation_id);
+        self.schedule_propagation_cleanup(args.propagation_id).await;
     }
 
     /// Server-received counterpart of [`Handle::finish_migration`] (`coord.vala:467-486`).
@@ -857,13 +955,16 @@ impl Handle {
             .execute_finish_migration(args.clone())
             .await;
         let handle = self.clone();
-        tokio::spawn(async move {
+        self.spawn_background(async move {
             handle
                 .propagation_handler
                 .finish_migration(args.level, args.data.clone())
                 .await;
-            handle.schedule_propagation_cleanup(args.propagation_id);
-        });
+            handle
+                .schedule_propagation_cleanup(args.propagation_id)
+                .await;
+        })
+        .await;
     }
 
     /// Server-received counterpart of [`Handle::prepare_enter`] (`coord.vala:488-511`).
@@ -877,7 +978,7 @@ impl Handle {
         self.propagation_handler
             .prepare_enter(args.level, args.data.clone())
             .await;
-        self.schedule_propagation_cleanup(args.propagation_id);
+        self.schedule_propagation_cleanup(args.propagation_id).await;
     }
 
     /// Server-received counterpart of [`Handle::finish_enter`] (`coord.vala:513-532`).
@@ -892,13 +993,16 @@ impl Handle {
             .execute_finish_enter(args.clone())
             .await;
         let handle = self.clone();
-        tokio::spawn(async move {
+        self.spawn_background(async move {
             handle
                 .propagation_handler
                 .finish_enter(args.level, args.data.clone())
                 .await;
-            handle.schedule_propagation_cleanup(args.propagation_id);
-        });
+            handle
+                .schedule_propagation_cleanup(args.propagation_id)
+                .await;
+        })
+        .await;
     }
 
     /// Server-received counterpart of [`Handle::we_have_splitted`] (`coord.vala:534-552`).
@@ -913,12 +1017,232 @@ impl Handle {
             .execute_we_have_splitted(args.clone())
             .await;
         let handle = self.clone();
-        tokio::spawn(async move {
+        self.spawn_background(async move {
             handle
                 .propagation_handler
                 .we_have_splitted(args.level, args.data.clone())
                 .await;
-            handle.schedule_propagation_cleanup(args.propagation_id);
-        });
+            handle
+                .schedule_propagation_cleanup(args.propagation_id)
+                .await;
+        })
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::FakeCoordinatorStubFactory;
+    use crate::traits::{
+        AbortEnterHandler, BeginEnterHandler, CompletedEnterHandler, EvaluateEnterHandler,
+    };
+    use futures::future::BoxFuture;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    struct NoopMap;
+    impl CoordinatorMap for NoopMap {
+        fn n_nodes(&self) -> u64 {
+            1
+        }
+        fn free_positions(&self, _level: usize) -> Vec<u32> {
+            vec![0]
+        }
+        fn can_reserve(&self, _level: usize) -> bool {
+            true
+        }
+        fn my_pos(&self, _level: usize) -> u32 {
+            0
+        }
+        fn fp_id(&self, _level: usize) -> i64 {
+            0
+        }
+    }
+
+    struct NoopPropagation;
+    impl PropagationHandler for NoopPropagation {
+        fn prepare_migration(&self, _level: usize, _data: TypedValue) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn finish_migration(&self, _level: usize, _data: TypedValue) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn prepare_enter(&self, _level: usize, _data: TypedValue) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn finish_enter(&self, _level: usize, _data: TypedValue) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn we_have_splitted(&self, _level: usize, _data: TypedValue) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    struct NoopEnter;
+    impl EvaluateEnterHandler for NoopEnter {
+        fn evaluate_enter<'a>(
+            &'a self,
+            _top: usize,
+            data: TypedValue,
+            _client_tuple: &'a [u32],
+        ) -> BoxFuture<'a, TypedValue> {
+            Box::pin(async move { data })
+        }
+    }
+    impl BeginEnterHandler for NoopEnter {
+        fn begin_enter<'a>(
+            &'a self,
+            _top: usize,
+            data: TypedValue,
+            _client_tuple: &'a [u32],
+        ) -> BoxFuture<'a, TypedValue> {
+            Box::pin(async move { data })
+        }
+    }
+    impl CompletedEnterHandler for NoopEnter {
+        fn completed_enter<'a>(
+            &'a self,
+            _top: usize,
+            data: TypedValue,
+            _client_tuple: &'a [u32],
+        ) -> BoxFuture<'a, TypedValue> {
+            Box::pin(async move { data })
+        }
+    }
+    impl AbortEnterHandler for NoopEnter {
+        fn abort_enter<'a>(
+            &'a self,
+            _top: usize,
+            data: TypedValue,
+            _client_tuple: &'a [u32],
+        ) -> BoxFuture<'a, TypedValue> {
+            Box::pin(async move { data })
+        }
+    }
+
+    fn noop_enter_handlers() -> EnterHandlers {
+        let h = Arc::new(NoopEnter);
+        EnterHandlers {
+            evaluate_enter: h.clone(),
+            begin_enter: h.clone(),
+            completed_enter: h.clone(),
+            abort_enter: h,
+        }
+    }
+
+    /// Spawns a running Manager with empty fakes; returns the handle, the cancel
+    /// token, and the manager task (so a test can assert teardown *returned*).
+    fn spawn_manager(config: Config) -> (Handle, CancellationToken, tokio::task::JoinHandle<()>) {
+        let (manager, handle) = Manager::new(
+            Topology::new([2]).expect("valid topology"),
+            Arc::new(NoopMap),
+            Arc::new(FakeCoordinatorStubFactory::new(Vec::new())),
+            Arc::new(NoopPropagation),
+            noop_enter_handlers(),
+            config,
+            None,
+        );
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(manager.run(cancel.child_token()));
+        (handle, cancel, task)
+    }
+
+    /// Background work is tracked: a panicking task is reaped (and logged) by
+    /// the run loop — it must not take the actor down or hide later work.
+    #[tokio::test]
+    async fn a_panicking_background_task_does_not_take_the_actor_down() {
+        // Swallow the panic's stderr noise; the assertion is on the actor, not the log.
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+
+        let (handle, cancel, _task) = spawn_manager(Config::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        handle.spawn_background(async { panic!("boom") }).await;
+        handle
+            .spawn_background(async move {
+                let _ = tx.send(());
+            })
+            .await;
+
+        let received = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        assert!(
+            matches!(received, Ok(Some(()))),
+            "work behind a panicking background task must still run"
+        );
+        assert_eq!(
+            handle.number_of_nodes().await,
+            Some(1),
+            "the actor must keep serving after a background panic"
+        );
+        cancel.cancel();
+        std::panic::set_hook(prev_hook);
+    }
+
+    /// Teardown REAPS the tracked set (close-then-join), never aborts it:
+    /// in-flight work finishes before `run` returns. (`JoinSet::shutdown()`
+    /// aborts — using it here would silently drop a half-applied propagation.)
+    #[tokio::test]
+    async fn teardown_reaps_tracked_background_work_instead_of_aborting_it() {
+        let (handle, cancel, task) = spawn_manager(Config::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        handle
+            .spawn_background(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _ = tx.send(());
+            })
+            .await;
+
+        cancel.cancel();
+        let done = tokio::time::timeout(Duration::from_secs(5), task).await;
+        assert!(done.is_ok(), "run() must return after the reap");
+        let completed = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        assert!(
+            matches!(completed, Ok(Some(()))),
+            "tracked work must be allowed to finish, not aborted at teardown"
+        );
+    }
+
+    /// A background task whose command is still queued when the actor is
+    /// cancelled must get its reply, or `run` never returns. Which `select!`
+    /// branch wins is random, hence the repetition.
+    #[tokio::test]
+    async fn teardown_answers_commands_queued_by_background_work() {
+        for _ in 0..64 {
+            let (handle, cancel, task) = spawn_manager(Config::default());
+            let caller = handle.clone();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            handle
+                .spawn_background(async move {
+                    cancel.cancel();
+                    let _ = caller.number_of_nodes().await;
+                    let _ = tx.send(());
+                })
+                .await;
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("run() must not hang on a queued command")
+                .expect("run() must not panic");
+            assert_eq!(rx.recv().await, Some(()));
+        }
+    }
+
+    /// A pending retention timer selects on the command channel closing, so
+    /// teardown never waits out the (200 s default) retention window.
+    #[tokio::test]
+    async fn a_pending_retention_timer_does_not_delay_teardown() {
+        // `Config::default()` carries the 200 s production retention.
+        let (handle, cancel, task) = spawn_manager(Config::default());
+        // `finish_enter`'s local apply schedules the cleanup task right after.
+        handle
+            .finish_enter(1, TypedValue::new("t", Vec::new()))
+            .await;
+
+        cancel.cancel();
+        let done = tokio::time::timeout(Duration::from_secs(5), task).await;
+        assert!(
+            done.is_ok(),
+            "teardown must not wait out the retention window"
+        );
     }
 }

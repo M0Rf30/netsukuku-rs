@@ -152,6 +152,17 @@ impl Drop for EnterGuard {
         if self.resolved {
             return;
         }
+        // `tokio::spawn` panics without a runtime context, and a panic here can
+        // land during unwind — the guard is dropped by the very task being
+        // aborted, and a panic while unwinding is unrecoverable (process abort).
+        // The only window that can hit it is a drop after the runtime is gone,
+        // and by then a best-effort release could not reach the coordinator
+        // anyway, so skipping is strictly better than panicking. Spawning during
+        // `JoinSet::shutdown` or during `Runtime` teardown itself is safe (both
+        // exercised), so the ordinary abort paths still get their retry.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
         let coord = self.coord.clone();
         let level = self.level;
         tokio::spawn(async move {
@@ -600,6 +611,17 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
+
+    /// A plain `#[test]` body runs with no tokio runtime context: dropping an
+    /// unresolved guard must skip its detached release instead of panicking
+    /// inside `Drop` (which during unwind would be unrecoverable).
+    #[test]
+    fn dropping_an_unresolved_enter_guard_without_a_runtime_does_not_panic() {
+        let coord = Arc::new(crate::fake::FakeCoordinatorClient::new(1));
+        let guard = EnterGuard::new(coord, 0);
+        assert!(!guard.resolved);
+        drop(guard);
+    }
 
     fn topo() -> Topology {
         Topology::new([4]).expect("valid topology")

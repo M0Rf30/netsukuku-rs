@@ -22,7 +22,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use thiserror::Error;
 
-use crate::coordinator::CoordinatorClient;
+use crate::coordinator::{CoordinatorClient, CoordinatorError};
 use crate::domain::{
     MigOp, PairTupleGNodeInt, PathHop, RequestPacket, TupleGNode, i_am_inside, make_tuple_from_hc,
     make_tuple_from_level, positions_equal, tuple_has_virtual_pos,
@@ -121,9 +121,18 @@ pub async fn execute_search(
         }
         match coord.reserve(min_host_lvl, reserve_request_id).await {
             Ok(r) => break (r.pos, r.eldership),
-            Err(_) => {
+            // Climb only when this level has no coordinator at all —
+            // `CoordinatorClient::reserve`'s own contract says
+            // `NoCoordinatorForLevel` means "try host_lvl + 1". Any other error
+            // (a transient `Unreachable` to a level that *does* have a
+            // coordinator, say) is "no answer", not "go up a level": climbing
+            // would reserve at the wrong hierarchy level and migrate the g-node
+            // into the wrong place. The second loop below treats every error as
+            // "no answer"; this one now agrees with it and with upstream.
+            Err(CoordinatorError::NoCoordinatorForLevel) => {
                 min_host_lvl += 1;
             }
+            Err(_) => return None,
         }
     };
 
@@ -1012,6 +1021,28 @@ mod tests {
         let root = TupleGNode::new(Vec::new(), Vec::new());
         let out = execute_search(&view, &coord, &root, usize::MAX, 1).await;
         assert!(out.is_none());
+    }
+
+    /// A transient reserve failure at a level that *has* a coordinator is
+    /// "no answer", not "climb": the first loop used to climb on any Err,
+    /// which would reserve the g-node at the wrong hierarchy level (and keep
+    /// climbing past the failing level to boot). `NoCoordinatorForLevel` —
+    /// what `fail_reserve_at` injects — still climbs; `Unreachable` must
+    /// stop the search after one call.
+    #[tokio::test]
+    async fn a_transient_reserve_failure_is_no_answer_not_a_climb() {
+        let view = two_level_view();
+        let coord = crate::fake::FakeCoordinatorClient::new(1);
+        coord.unreachable_reserve_at(1);
+        let gnode = TupleGNode::new(vec![0], vec![0]);
+        let out = execute_search(&view, &coord, &gnode, 2, 1).await;
+        assert!(out.is_none());
+        let calls = coord.calls();
+        assert_eq!(
+            calls.iter().filter(|c| c.starts_with("reserve(")).count(),
+            1,
+            "a transient failure must not climb to another level: {calls:?}"
+        );
     }
 
     #[tokio::test]

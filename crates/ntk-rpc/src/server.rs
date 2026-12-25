@@ -256,7 +256,7 @@ async fn serve_connection(
     let (write_tx, mut write_rx) = mpsc::channel::<Envelope>(limits.reply_queue.max(1));
     let writer_dead = CancellationToken::new();
 
-    let writer = tokio::spawn({
+    let mut writer = tokio::spawn({
         let writer_dead = writer_dead.clone();
         async move {
             while let Some(envelope) = write_rx.recv().await {
@@ -339,8 +339,22 @@ async fn serve_connection(
                                     correlation_id,
                                     malformed("incompatible or missing protocol version"),
                                 );
-                                if write_tx.send(response).await.is_err() {
-                                    break;
+                                // Bounded like every other await on this
+                                // connection. This send is the one reply path
+                                // NOT inside an `inflight` task, so a bare
+                                // `send().await` parks the loop *outside*
+                                // cancellation: a peer that stops reading and
+                                // lets the (single-slot) reply queue fill would
+                                // pin the connection — and `serve()`'s final
+                                // join — past shutdown.
+                                tokio::select! {
+                                    sent = write_tx.send(response) => {
+                                        if sent.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    () = cancel.cancelled() => break,
+                                    () = writer_dead.cancelled() => break,
                                 }
                             }
                             continue;
@@ -370,6 +384,16 @@ async fn serve_connection(
         }
     }
     drop(write_tx);
-    let _ = writer.await;
+    // Bound the writer drain by cancellation. The writer can be parked in
+    // `sink.send` behind a peer that stopped reading; that send only ends when
+    // the socket closes, so an unbounded `writer.await` would pin this task —
+    // and `serve()`'s final join — past shutdown. On cancel, abort and reap.
+    tokio::select! {
+        _ = &mut writer => {}
+        () = cancel.cancelled() => {
+            writer.abort();
+            let _ = writer.await;
+        }
+    }
     while inflight.join_next().await.is_some() {}
 }
