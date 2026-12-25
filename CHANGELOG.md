@@ -4,7 +4,9 @@ All notable changes to this project are documented here. Versions follow [Semant
 Versioning](https://semver.org/spec/v2.0.0.html); the twelve `ntk-*` crates and `ntkd` are
 released in lockstep, so they always share a version even when only some of them changed.
 
-## [Unreleased]
+## [0.1.10]
+
+Hardening release: remotely reachable panics, teardown and migration races, route recovery.
 
 ### Fixed
 
@@ -66,6 +68,8 @@ released in lockstep, so they always share a version even when only some of them
   enforced narrowly (neighborhood's five methods plus `PeerService::exec`); uniform enforcement
   would break pre-join negotiation and upstream interop, so the surface is documented rather
   than changed — widening it is an owner policy decision, not a silent fix.
+- **Dependencies updated**, including `serde_json` 1.0.157 for RUSTSEC-2026-0649, -0650 and
+  -0659.
 
 ## [0.1.9]
 
@@ -590,6 +594,7 @@ them over native netlink, never by shelling out to `ip`.
 Only five of the twelve crates reached crates.io under this version, for the rate-limit reason
 described under 0.1.1. Use 0.1.2 instead.
 
+[0.1.10]: https://github.com/M0Rf30/netsukuku-rs/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/M0Rf30/netsukuku-rs/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/M0Rf30/netsukuku-rs/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/M0Rf30/netsukuku-rs/compare/v0.1.6...v0.1.7
