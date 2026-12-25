@@ -1855,9 +1855,9 @@ where
             // Gating hooking/identities on qspn success inverts that order and
             // silently drops join capability on a transient failure, while every
             // consumer still sees a live arc. The qspn-dependent wiring is
-            // skipped instead; a replayed ArcAdded retries add_arc (the guard at
-            // the top of this arm passes: no registry entry was set), so routing
-            // catches up when the failure clears.
+            // skipped instead. `ArcAdded` fires once per link, so routing catches
+            // up at the next `reattach_known_arcs` (migration) or
+            // `resync_neighborhood` (event lag), not on a timer.
             let qspn_arc = match add_arc_result {
                 Ok(qspn_arc) => Some(qspn_arc),
                 Err(err) => {

@@ -26,16 +26,15 @@ released in lockstep, so they always share a version even when only some of them
   computed at `request_arc` time, but `export_arc` — the only place a slot is consumed — never
   re-checked the cap, and the unbounded task round trip plus symmetric discovery let exports
   exceed it, breaking the bound ntkd's ArcId registry relies on. The cap is re-checked at export
-  time; a refused arc stays `Requested`, so the next `request_arc` re-negotiates a fresh `can_i`.
+  time; a refused arc returns to `Discovered`, so its pending slot can be reclaimed.
 - **Module actors no longer leak untracked tasks, and delayed timers are cancellable.**
   ntk-coordinator's five `Execute*` RPC arms and six local-apply/cleanup spawns were bare
   `tokio::spawn` with dropped handles — panics silently swallowed (the same class that hid a
   peerservices shutdown bug), and shutdown left work detached. They now route through an
   actor-owned `JoinSet` that `run` reaps gracefully: close-then-join, never `JoinSet::shutdown`,
-  whose Drop aborts — wrong for the propagation tasks. Retention-cleanup sleeps select on
-  command-channel close, so teardown no longer waits out the 200 s default window. ntk-qspn's
-  three bare-sleep timer tasks select on close the same way and log `JoinError` panics instead
-  of matching `Some(_)`; ntk-hooking's `EnterGuard::drop` no longer spawns an abort retry
+  whose Drop aborts — wrong for the propagation tasks — and serves already-queued commands while
+  it drains. Retention-cleanup sleeps select on command-channel close, so teardown does not wait
+  out the 200 s default window. ntk-qspn logs timer-task panics; ntk-hooking's `EnterGuard::drop` no longer spawns an abort retry
   without a runtime context, which panicked once the runtime was gone.
 - **RPC reply paths are bounded by cancellation.** An unread peer could pin a connection past
   cancellation at two reply-path sites in ntk-rpc; both are now cancellation-bounded, pinned by
@@ -49,11 +48,11 @@ released in lockstep, so they always share a version even when only some of them
   `change_route` — the snapshot is authoritative, and the identity path already adopted
   leftovers.
 - **An `ArcAdded` whose qspn `add_arc` failed keeps its hooking/identity wiring.** The event was
-  dropped whole, stranding both behind a routing failure. Upstream negotiates via hooking first
-  and replayed events retry, so only the qspn wiring is skipped now.
+  dropped whole, stranding both behind a routing failure. Upstream negotiates via hooking first,
+  so only the qspn wiring is skipped now.
 - **Hooking search climbs only on `NoCoordinatorForLevel`.** It climbed on *any* coordinator
   error, including transient `Unreachable`, contradicting the trait's own contract; a transient
-  failure now retries the level instead of abandoning it.
+  failure now ends that search instead of reserving at the wrong level.
 - **Mesh-fixture scenarios no longer collide on root-namespace link names.** The netns fixture
   creates every scenario's veths/bridges in the shared root namespace by name (members are all
   `eth0`/`eth1`) with no serialization: parallel scenarios raced on `EEXIST`, and a test failing

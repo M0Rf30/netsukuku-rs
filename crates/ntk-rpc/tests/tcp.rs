@@ -331,18 +331,15 @@ async fn an_unreading_peer_cannot_pin_the_connection_past_cancellation() {
     );
     cancel.cancel();
 
-    // With the cancellable send, the loop breaks, the socket closes, the
-    // blocked sender errors out, and `serve()` joins the connection task.
-    // Without it, the join hangs until this timeout fires.
-    let done = tokio::time::timeout(Duration::from_secs(10), async {
-        sender.await.expect("sender task joins");
-        server_task.await.expect("server task joins");
-    })
-    .await;
-    assert!(
-        done.is_ok(),
-        "cancellation must not be pinned by an unreading peer"
-    );
+    // With the cancellable send, the loop breaks and `serve()` joins the
+    // connection task. Without it, the join hangs until this timeout fires.
+    // Only the server is timed: when the blocked client notices the close is
+    // up to the kernel's zero-window handling.
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .expect("cancellation must not be pinned by an unreading peer")
+        .expect("server task joins");
+    sender.abort();
 }
 
 #[tokio::test]

@@ -922,15 +922,8 @@ impl Actor {
         let interval = self.state.config().arc_gather_debounce;
         let cmd_tx = self.cmd_tx.clone();
         self.timers.spawn(async move {
-            // `closed()` completes the moment the actor's receiver drops, so
-            // `timers.shutdown()` never waits out a pending debounce window —
-            // the command it would deliver has no recipient by then anyway.
-            tokio::select! {
-                () = tokio::time::sleep(interval) => {
-                    let _ = cmd_tx.send(Command::ArcGatherWindowElapsed);
-                }
-                () = cmd_tx.closed() => {}
-            }
+            tokio::time::sleep(interval).await;
+            let _ = cmd_tx.send(Command::ArcGatherWindowElapsed);
         });
     }
 
@@ -1845,16 +1838,9 @@ impl Actor {
         }
         let delay = self.state.config().presence_notified_delay;
         let events_tx = self.events_tx.clone();
-        let cmd_tx = self.cmd_tx.clone();
         self.timers.spawn(async move {
-            // `closed()` (actor's receiver gone) keeps `timers.shutdown()` from
-            // waiting out the delay — the event it would emit has no readers.
-            tokio::select! {
-                () = tokio::time::sleep(delay) => {
-                    let _ = events_tx.send(QspnEvent::PresenceNotified);
-                }
-                () = cmd_tx.closed() => {}
-            }
+            tokio::time::sleep(delay).await;
+            let _ = events_tx.send(QspnEvent::PresenceNotified);
         });
     }
 
@@ -1892,14 +1878,8 @@ impl Actor {
         let old_position = outcome.old_position;
         let cmd_tx = self.cmd_tx.clone();
         self.timers.spawn(async move {
-            // `closed()` (actor's receiver gone) keeps `timers.shutdown()` from
-            // waiting out the delay — the command it would deliver has no recipient.
-            tokio::select! {
-                () = tokio::time::sleep(delay) => {
-                    let _ = cmd_tx.send(Command::PublishConnectivity { old_position });
-                }
-                () = cmd_tx.closed() => {}
-            }
+            tokio::time::sleep(delay).await;
+            let _ = cmd_tx.send(Command::PublishConnectivity { old_position });
         });
     }
 

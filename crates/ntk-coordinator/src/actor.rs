@@ -504,13 +504,29 @@ impl Manager {
         // teardown must not race a still-applying propagation (the local apply
         // of a `finish_*` is what triggers the rehook in ntkd, and it can
         // legitimately outlive this generation — see `shutdown.rs`), so every
-        // task here must be allowed to finish. Each is bounded — a local apply
-        // or a timed wait that folds a closed channel — and a task stuck on a
-        // reply nobody will send parks only until the supervisor's drain window
-        // aborts the whole actor, the same backstop every other slow shutdown
-        // path here has.
+        // task here must be allowed to finish. Commands already queued are still
+        // served: `close()` keeps them buffered, so a task awaiting a reply to one
+        // would otherwise wait forever (`migrate()` joins this actor with no
+        // timeout), and a queued `Cmd::Background` would be lost.
         self.cmd_rx.close();
-        while self.background.join_next().await.is_some() {}
+        loop {
+            tokio::select! {
+                Some(cmd) = self.cmd_rx.recv() => match cmd {
+                    Cmd::Background(f) => {
+                        self.background.spawn(f);
+                    }
+                    cmd => self.state.handle(cmd),
+                },
+                Some(joined) = self.background.join_next() => {
+                    if let Err(error) = joined
+                        && error.is_panic()
+                    {
+                        warn!(error = %error, "coordinator: background task panicked");
+                    }
+                }
+                else => break,
+            }
+        }
     }
 }
 
@@ -1185,6 +1201,30 @@ mod tests {
             matches!(completed, Ok(Some(()))),
             "tracked work must be allowed to finish, not aborted at teardown"
         );
+    }
+
+    /// A background task whose command is still queued when the actor is
+    /// cancelled must get its reply, or `run` never returns. Which `select!`
+    /// branch wins is random, hence the repetition.
+    #[tokio::test]
+    async fn teardown_answers_commands_queued_by_background_work() {
+        for _ in 0..64 {
+            let (handle, cancel, task) = spawn_manager(Config::default());
+            let caller = handle.clone();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            handle
+                .spawn_background(async move {
+                    cancel.cancel();
+                    let _ = caller.number_of_nodes().await;
+                    let _ = tx.send(());
+                })
+                .await;
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("run() must not hang on a queued command")
+                .expect("run() must not panic");
+            assert_eq!(rx.recv().await, Some(()));
+        }
     }
 
     /// A pending retention timer selects on the command channel closing, so

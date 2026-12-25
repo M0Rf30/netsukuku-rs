@@ -1680,13 +1680,17 @@ where
         // in that window. This is the only place that spends a slot, so a filled
         // cap must refuse here — otherwise `max_arcs` is advisory only and ntkd's
         // qspn ArcId registry (and `NeighborhoodConfig::max_arcs` itself) grows
-        // past it. The arc stays `Requested`; the peer's next `request_arc`
-        // re-negotiates and sees a fresh `can_i = false`.
+        // past it. The arc goes back to `Discovered`: negotiation is over, and
+        // `reap_stale_pending` never reclaims a `Requested` slot.
         if self.exported_count() >= self.max_arcs {
             tracing::debug!(
                 mac,
                 "ntk-neighborhood: export_arc refused, arc cap reached during negotiation"
             );
+            if let Some(entry) = self.arcs.get_mut(mac) {
+                entry.arc.state = ArcState::Discovered;
+            }
+            self.publish_snapshot();
             return;
         }
         let Some(caller_nic) = self.nics.get(&entry.arc.my_dev).map(|nic| NicRef {
@@ -2214,7 +2218,7 @@ mod tests {
             "the cap filled during negotiation: the second export must be refused"
         );
         assert_eq!(mgr.arcs["peer-a"].arc.state, ArcState::Established);
-        assert_eq!(mgr.arcs["peer-b"].arc.state, ArcState::Requested);
+        assert_eq!(mgr.arcs["peer-b"].arc.state, ArcState::Discovered);
     }
 
     // ---- find_collision: the four dedup rules -----------------------------
