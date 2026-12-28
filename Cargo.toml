@@ -59,7 +59,7 @@ rand = "0.10"
 # netlink like the veth fixture does, rather than shelling out to `iw`. Same rust-netlink family
 # and release train as `rtnetlink`/`netlink-packet-route` above.
 wl-nl80211 = "0.9"
-netlink-packet-core = "0.9"
+netlink-packet-core = "1.0"
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"
